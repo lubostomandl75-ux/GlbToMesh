@@ -16,6 +16,9 @@
     <Filter Include="Core">
       <UniqueIdentifier>{2ff4a085-69e9-4066-8678-a5968e6ef344}</UniqueIdentifier>
     </Filter>
+    <Filter Include="cgltf">
+      <UniqueIdentifier>{5b0e7a5c-3f1d-4d8e-9a43-0c6f2d7e1b94}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Formats">
       <UniqueIdentifier>{727bf5d6-b062-466a-b8a8-a171856bab17}</UniqueIdentifier>
     </Filter>
@@ -27,6 +30,9 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="cgltf\cgltf.cpp">
+      <Filter>cgltf</Filter>
+    </ClCompile>
     <ClCompile Include="core\ExportUtil.cpp">
       <Filter>Core</Filter>
     </ClCompile>
@@ -77,6 +83,9 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="cgltf\cgltf.h">
+      <Filter>cgltf</Filter>
+    </ClInclude>
     <ClInclude Include="core\ExportUtil.h">
       <Filter>Core</Filter>
     </ClInclude>

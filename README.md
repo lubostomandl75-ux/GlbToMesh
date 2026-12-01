@@ -14,21 +14,48 @@ kostry, skinningu a animací**. Dnes umí dva výstupní formáty:
 Program je postavený tak, aby šel **v budoucnu rozšířit o další výstupní formát** bez zásahu do zbytku programu: nový formát je
 jedna třída a jeden řádek v seznamu formátů, viz kapitola [Jak přidat další výstupní formát](#jak-přidat-další-výstupní-formát).
 
-glTF se čte přes **Microsoft glTF-SDK** (`GLBResourceReader`, `GLTFResourceReader`, `Deserialize`); ten je přibalený ve složce
-`GlbToMesh\glTF-SDK` (včetně RapidJSON) a sestavuje se jako statická knihovna přímo v řešení. Výstupní soubory zapisují vlastní
+glTF se čte přes knihovnu **[cgltf](https://github.com/jkuhlmann/cgltf)** (jeden hlavičkový soubor; `cgltf_parse`, `cgltf_load_buffers`,
+`cgltf_validate`, `cgltf_accessor_unpack_floats`); je přibalená beze změn ve složce `GlbToMesh\cgltf`. Výstupní soubory zapisují vlastní
 zapisovače podle `CMO.h`, `SDKMesh.h` a načítačů z DirectXTK, včetně týchž kontrol limitů, jaké dělají načítače (počty meshů,
 materiálů a bufferů, deklarace vrcholů, odkazy mezi snímky), takže program nevytvoří soubor, který by DirectXTK odmítl.
 
-Opačný směr (CMO / SDKMESH → GLB) dělá samostatný program `MeshToGlb`.
+## Historie verzí
+
+### Verze 1.5.0 - Aktuální verze
+
+* **Načítání glTF přes knihovnu cgltf** – Microsoft glTF-SDK a RapidJSON nahradila jednohlavičková knihovna
+  [cgltf](https://github.com/jkuhlmann/cgltf) 1.15. Řešení má teď jediný projekt a exe je zhruba o polovinu menší. Výstupní
+  soubory jsou stejné jako ve verzi 1.0.0, což se ověřilo na modelech z Khronos glTF-Sample-Assets.
+* **Přesnější chybová hlášení při čtení** – např. když je soubor `.bin` kratší, než uvádí glTF, nebo když je soubor uříznutý.
+  Soubory glTF 1.0 se odmítnou jako nepodporované a normalizované akcesory typu `unsigned int`, které specifikace glTF nepovoluje,
+  se také odmítnou.
+* **Hlavička programu** – po spuštění se vypíše název, verze a autor z prostředku `VERSIONINFO` v exe.
+* **Nápověda při spuštění bez argumentů** – místo chyby „No input file given“ se vypíše nápověda (návratový kód 0).
+* **Oprava jména autora** v `Resource.rc` (`CompanyName` bylo uloženo v nesprávném kódování).
+* **Úprava kódu** – společný kód převodníků CMO a SDKMESH (materiály, transformace UV, varování, volby převodu, zápis binárních dat)
+  a jedna tabulka společných přepínačů pro jejich zpracování i nápovědu. Výstup se tím nezměnil.
+
+### Verze 1.0.0
+
+* **Výstupní formáty CMO a SDKMESH** – SDKMESH verze 101 (Blinn-Phong) nebo 200 s PBR materiály (`--pbr`), s kontrolami limitů
+  podle načítačů DirectXTK.
+* **Vstup glTF 2.0** – `.glb` i `.gltf` s vnějšími soubory nebo daty v URI, včetně rozšíření `KHR_texture_transform`,
+  `KHR_materials_unlit`, `KHR_materials_pbrSpecularGlossiness`, `KHR_materials_emissive_strength` a `KHR_mesh_quantization`.
+* **Materiály a textury** – textury se z glTF vyberou beze změny jako samostatné soubory (`--no-textures`, `--texture-dir`).
+* **Hierarchie, kostra, skinning a animace** – v CMO jsou animace v souboru, u SDKMESH v souborech `.sdkmesh_anim`
+  (`--anim-fps`), `--no-anim` je vynechá.
+* **Souřadnicová soustava a barvy** – `--left-handed`, `--right-handed` a `--srgb-colors`. Pro SDKMESH `--bake-transforms`
+  a pro CMO `--pixel-shader`.
+* **Rozšiřitelná architektura** – nový výstupní formát je jedna třída a jeden řádek v seznamu formátů (`--list-formats`).
 
 ## Sestavení (Visual Studio 2026)
 
 Potřebné je jen Visual Studio 2026 Community s úlohou **Vývoj desktopových aplikací v C++** (nástroje MSVC v145,
-Windows SDK). Žádné další knihovny ani NuGet balíčky; vše potřebné je ve složce `GlbToMesh\glTF-SDK`.
+Windows SDK). Žádné další knihovny ani NuGet balíčky; vše potřebné je ve složce `GlbToMesh\cgltf`.
 
 1. Otevřít `GlbToMesh.slnx`.
-2. Zvolit konfiguraci **Debug | x64** nebo **Release | x64** (oba projekty mají konfigurace jen pro x64; platforma x86 je sice uvedena
-   v souboru řešení, ale žádný projekt pro ni konfiguraci nemá) a *Sestavit → Sestavit řešení* (`Ctrl+Shift+B`).
+2. Zvolit konfiguraci **Debug | x64** nebo **Release | x64** (projekt má konfigurace jen pro x64; platforma x86 je sice uvedena
+   v souboru řešení, ale projekt pro ni konfiguraci nemá) a *Sestavit → Sestavit řešení* (`Ctrl+Shift+B`).
 3. Výsledek: `GlbToMesh.exe` ve výchozí výstupní složce Visual Studia (např. `x64\Release\` vedle `GlbToMesh.slnx`).
 
 Úklid: `clean.bat` v kořeni smaže složku `.vs` a všechny složky `x64` (výsledky sestavení a mezivýsledky) a na konci čeká na klávesu.
@@ -37,12 +64,11 @@ Co řešení obsahuje:
 
 | Projekt     | Typ                                    | Poznámka                                                                                                                                        |
 | ----------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GlbToMesh` | konzolová aplikace (výchozí spouštěný) | `main.cpp`, `AppInfo.*`, `CommandLine.*`, `core\`, `formats\`, `Resource.rc`; vstupní bod `wmain` (argumenty a názvy souborů v UTF-16 → UTF-8, takže fungují i české názvy) |
-| `glTF-SDK`  | statická knihovna                      | `GlbToMesh\glTF-SDK\Src\*.cpp` (Microsoft glTF-SDK, beze změn); RapidJSON je ve složce `RapidJson`                                              |
+| `GlbToMesh` | konzolová aplikace (výchozí spouštěný) | `main.cpp`, `AppInfo.*`, `CommandLine.*`, `core\`, `formats\`, `cgltf\`, `Resource.rc`; vstupní bod `wmain` (argumenty a názvy souborů v UTF-16 → UTF-8, takže fungují i české názvy) |
 
 Nastavení projektu `GlbToMesh`: `PlatformToolset v145`, `/std:c++20`, režim shody (`/permissive-`), úroveň varování `/W3`. Hlavičky
-glTF-SDK se v kódu zapisují jako `<glTF-SDK/Inc/...>` a hledají se od složky projektu (*Další adresáře pro vložené soubory*:
-`$(ProjectDir);$(SolutionDir);$(SolutionDir)gltf-SDK`).
+cgltf se v kódu vkládá jako `<cgltf/cgltf.h>` a hledá se od složky projektu (*Další adresáře pro vložené soubory*:
+`$(ProjectDir);$(SolutionDir)`); implementace knihovny se překládá v `cgltf\cgltf.cpp` (`CGLTF_IMPLEMENTATION`).
 Zdrojové soubory jsou UTF-8 s BOM a konci řádků LF, formátování určuje `.clang-format` v kořeni. Standardní knihovna C++ je ponechána
 ve výchozím nastavení Visual Studia (dynamické CRT), takže na jiném počítači je potřeba *Microsoft Visual C++ Redistributable*;
 chcete-li program bez závislostí, přepněte v *Vlastnosti → C/C++ → Generování kódu → Knihovna runtime* na `/MT`. Argumenty při ladění
@@ -373,7 +399,7 @@ flowchart TB
 
     subgraph LOAD["1 · Načtení"]
         direction LR
-        loader["<b>Gltf::Load</b><br/>Microsoft glTF-SDK"] --> scena["<b>Gltf::Scene</b><br/>neutrální scéna (glTF 2.0)"]
+        loader["<b>Gltf::Load</b><br/>cgltf"] --> scena["<b>Gltf::Scene</b><br/>neutrální scéna (glTF 2.0)"]
     end
 
     subgraph EXPORT["2 · Export – jeden exportér na formát"]
@@ -445,7 +471,7 @@ GlbToMesh/
     OutputFormat.h             rozhraní formátu, přepínače formátu, výsledek exportu, registr
     FormatRegistry.cpp         registr formátů
     OutputWriter.h/.cpp        jediný zápis souborů na disk
-    GltfLoader.h/.cpp          načtení glTF/GLB (Microsoft glTF-SDK) do Gltf::Scene
+    GltfLoader.h/.cpp          načtení glTF/GLB (cgltf) do Gltf::Scene
     GltfScene.h                neutrální model scény
     ExportUtil.h/.cpp          společný základ převodníků (SceneConverter, ConvertOptions, materiály, UV, obálka)
     ByteWriter.h               paměťový buffer pro zápis binárních souborů (CMO, SDKMESH)
@@ -454,7 +480,7 @@ GlbToMesh/
     FormatList.cpp             SEZNAM FORMÁTŮ (jediné místo, které se při přidání formátu upravuje)
     cmo/                       CmoOutputFormat (adaptér), CmoConverter (převod), CmoWriter (zápis), CmoModel.h, CmoFormat.h (struktury souboru)
     sdkmesh/                   SdkMeshOutputFormat, SdkMeshConverter, SdkMeshWriter, SdkMeshModel.h, SdkMeshFormat.h
-  glTF-SDK/                    Microsoft glTF-SDK + RapidJSON (statická knihovna, beze změn)
+  cgltf/                       knihovna cgltf (cgltf.h beze změn, cgltf.cpp s implementací)
 ```
 
 ### Konvence ve zdrojových kódech
@@ -466,8 +492,7 @@ GlbToMesh/
   zapisovače), jsou popsané u deklarace uvnitř třídy. Jednotlivá pole struktur se nekomentují jedna po druhé, jen kde to není z názvu
   zřejmé.
 - **Členy tříd** se jmenují bez předpony (`model`, `scene`, `mirror`) a uvnitř třídy se vždy používají s `this->`. Předpona `m_`
-  se nepoužívá. Přibalený Microsoft glTF-SDK `m_` používá, ale je to cizí kód, který se kvůli snadnému porovnání s originálem
-  nemění.
+  se nepoužívá. Přibalená knihovna cgltf je cizí kód v C, který se kvůli snadné aktualizaci nemění a těmto konvencím nepodléhá.
 - **Soubory**: UTF-8 s BOM, konce řádků LF (`.vcxproj` a `.slnx` mají CRLF), odsazení tabulátory.
 
 ## Co se převádí a jak
@@ -896,8 +921,7 @@ soubor (polohy trojúhelníků se zachovají).
 
 ## Licence třetích stran
 
-Přibalený Microsoft glTF-SDK a RapidJSON jsou pod licencí MIT, viz `GlbToMesh\glTF-SDK\LICENSE` a
-`GlbToMesh\glTF-SDK\thirdPartyNotices.txt`.
+Přibalená knihovna cgltf (verze 1.15) je pod licencí MIT, viz `GlbToMesh\cgltf\LICENSE`.
 
 ---
 

@@ -14,22 +14,49 @@ textures, hierarchy, skeletons, skinning and animations**. It currently writes t
 The program is built so that **another output format can be added later** without touching the rest of the program: a new format is
 one class and one line in the format list, see [How to add another output format](#how-to-add-another-output-format).
 
-glTF is read with **Microsoft glTF-SDK** (`GLBResourceReader`, `GLTFResourceReader`, `Deserialize`), which is bundled in
-`GlbToMesh\glTF-SDK` (with RapidJSON) and built as a static library inside the solution. The output files are written by our own
+glTF is read with the **[cgltf](https://github.com/jkuhlmann/cgltf)** library (a single header; `cgltf_parse`, `cgltf_load_buffers`,
+`cgltf_validate`, `cgltf_accessor_unpack_floats`), bundled unmodified in `GlbToMesh\cgltf`. The output files are written by our own
 writers modelled on `CMO.h`, `SDKMesh.h` and the DirectXTK loaders, including the same limit checks the loaders make (counts of
 meshes, materials and buffers, vertex declarations, links between frames), so the program does not produce a file DirectXTK would
 reject.
 
-The opposite direction (CMO / SDKMESH → GLB) is done by the separate program `MeshToGlb`.
+## Version history
+
+### Version 1.5.0 - Current version
+
+* **glTF is read with the cgltf library** – Microsoft glTF-SDK and RapidJSON were replaced by the single-header library
+  [cgltf](https://github.com/jkuhlmann/cgltf) 1.15. The solution now has a single project and the exe is about half the size. The
+  output files are the same as in version 1.0.0, which was verified on models from Khronos glTF-Sample-Assets.
+* **More precise read errors** – e.g. when a `.bin` file is shorter than the glTF says, or when a file is truncated. glTF 1.0 files
+  are rejected as unsupported, and normalized `unsigned int` accessors, which the glTF specification does not allow, are rejected too.
+* **Program banner** – at start the program prints its name, version and author from the `VERSIONINFO` resource of the exe.
+* **Help when run without arguments** – the help is printed instead of the "No input file given" error (exit code 0).
+* **Author name fix** in `Resource.rc` (`CompanyName` was stored in the wrong encoding).
+* **Code cleanup** – shared code of the CMO and SDKMESH converters (materials, UV transforms, warnings, conversion options, binary
+  output) and one table of common options that drives both their parsing and the help. The output did not change.
+
+### Version 1.0.0
+
+* **CMO and SDKMESH output formats** – SDKMESH version 101 (Blinn-Phong) or 200 with PBR materials (`--pbr`), with limit checks
+  matching the DirectXTK loaders.
+* **glTF 2.0 input** – `.glb` and `.gltf` with external files or data URIs, including the `KHR_texture_transform`,
+  `KHR_materials_unlit`, `KHR_materials_pbrSpecularGlossiness`, `KHR_materials_emissive_strength` and `KHR_mesh_quantization`
+  extensions.
+* **Materials and textures** – textures are extracted from the glTF unchanged as separate files (`--no-textures`, `--texture-dir`).
+* **Hierarchy, skeleton, skinning and animations** – CMO stores the animations in the file, SDKMESH in `.sdkmesh_anim` files
+  (`--anim-fps`); `--no-anim` leaves them out.
+* **Coordinate system and colors** – `--left-handed`, `--right-handed` and `--srgb-colors`. `--bake-transforms` for SDKMESH and
+  `--pixel-shader` for CMO.
+* **Extensible architecture** – a new output format is one class and one line in the format list (`--list-formats`).
 
 ## Building (Visual Studio 2026)
 
 All that is needed is Visual Studio 2026 Community with the **Desktop development with C++** workload (MSVC v145 tools, Windows SDK).
-No other libraries or NuGet packages; everything required is in `GlbToMesh\glTF-SDK`.
+No other libraries or NuGet packages; everything required is in `GlbToMesh\cgltf`.
 
 1. Open `GlbToMesh.slnx`.
-2. Select **Debug | x64** or **Release | x64** (both projects have configurations for x64 only; the solution file lists an x86 platform,
-   but no project has a configuration for it) and *Build → Build Solution* (`Ctrl+Shift+B`).
+2. Select **Debug | x64** or **Release | x64** (the project has configurations for x64 only; the solution file lists an x86 platform,
+   but the project has no configuration for it) and *Build → Build Solution* (`Ctrl+Shift+B`).
 3. Result: `GlbToMesh.exe` in the default Visual Studio output folder (e.g. `x64\Release\` next to `GlbToMesh.slnx`).
 
 Cleaning up: `clean.bat` in the root deletes the `.vs` folder and every `x64` folder (build results and intermediate files) and waits
@@ -39,12 +66,11 @@ What the solution contains:
 
 | Project     | Type                                  | Notes                                                                                                                                                        |
 | ----------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GlbToMesh` | console application (startup project) | `main.cpp`, `AppInfo.*`, `CommandLine.*`, `core\`, `formats\`, `Resource.rc`; entry point `wmain` (arguments and file names are converted from UTF-16 to UTF-8, so non-ASCII names work) |
-| `glTF-SDK`  | static library                        | `GlbToMesh\glTF-SDK\Src\*.cpp` (Microsoft glTF-SDK, unmodified); RapidJSON is in `RapidJson`                                                                 |
+| `GlbToMesh` | console application (startup project) | `main.cpp`, `AppInfo.*`, `CommandLine.*`, `core\`, `formats\`, `cgltf\`, `Resource.rc`; entry point `wmain` (arguments and file names are converted from UTF-16 to UTF-8, so non-ASCII names work) |
 
 Settings of the `GlbToMesh` project: `PlatformToolset v145`, `/std:c++20`, conformance mode (`/permissive-`), warning level `/W3`.
-glTF-SDK headers are written in the code as `<glTF-SDK/Inc/...>` and are looked up from the project folder (*Additional Include
-Directories*: `$(ProjectDir);$(SolutionDir);$(SolutionDir)gltf-SDK`).
+cgltf is included in the code as `<cgltf/cgltf.h>` and is looked up from the project folder (*Additional Include
+Directories*: `$(ProjectDir);$(SolutionDir)`); the library implementation is compiled in `cgltf\cgltf.cpp` (`CGLTF_IMPLEMENTATION`).
 Sources are UTF-8 with BOM and LF line endings; formatting is defined by `.clang-format` in the root. The C++ runtime is left at the
 Visual Studio default (dynamic CRT), so another computer needs the *Microsoft Visual C++ Redistributable*; for a dependency-free
 program switch *Properties → C/C++ → Code Generation → Runtime Library* to `/MT`. Debug arguments are set in *Properties →
@@ -381,7 +407,7 @@ flowchart TB
 
     subgraph LOAD["1 · Loading"]
         direction LR
-        loader["<b>Gltf::Load</b><br/>Microsoft glTF-SDK"] --> scena["<b>Gltf::Scene</b><br/>neutral scene (glTF 2.0)"]
+        loader["<b>Gltf::Load</b><br/>cgltf"] --> scena["<b>Gltf::Scene</b><br/>neutral scene (glTF 2.0)"]
     end
 
     subgraph EXPORT["2 · Export – one exporter per format"]
@@ -454,7 +480,7 @@ GlbToMesh/
     OutputFormat.h             format interface, format options, export result, registry
     FormatRegistry.cpp         format registry
     OutputWriter.h/.cpp        the only writer of files
-    GltfLoader.h/.cpp          loading glTF/GLB (Microsoft glTF-SDK) into Gltf::Scene
+    GltfLoader.h/.cpp          loading glTF/GLB (cgltf) into Gltf::Scene
     GltfScene.h                neutral scene model
     ExportUtil.h/.cpp          shared base of the converters (SceneConverter, ConvertOptions, materials, UV, bounds)
     ByteWriter.h               in-memory buffer for writing binary files (CMO, SDKMESH)
@@ -463,7 +489,7 @@ GlbToMesh/
     FormatList.cpp             THE FORMAT LIST (the only place edited when adding a format)
     cmo/                       CmoOutputFormat (adapter), CmoConverter (conversion), CmoWriter (writing), CmoModel.h, CmoFormat.h (file structures)
     sdkmesh/                   SdkMeshOutputFormat, SdkMeshConverter, SdkMeshWriter, SdkMeshModel.h, SdkMeshFormat.h
-  glTF-SDK/                    Microsoft glTF-SDK + RapidJSON (static library, unmodified)
+  cgltf/                       the cgltf library (cgltf.h unmodified, cgltf.cpp with the implementation)
 ```
 
 ### Source conventions
@@ -475,8 +501,7 @@ GlbToMesh/
   (the `Converter` classes, the writers) are documented at the declaration inside the class. Individual struct fields are not commented
   one by one, only where the name is not self-explanatory.
 - **Class members** have no prefix (`model`, `scene`, `mirror`) and are always used with `this->` inside the class. The `m_` prefix is
-  not used. The bundled Microsoft glTF-SDK does use `m_`, but it is foreign code that is left unchanged to stay easy to compare with
-  the original.
+  not used. The bundled cgltf library is foreign C code that is left unchanged to stay easy to update and does not follow these rules.
 - **Files**: UTF-8 with BOM, LF line endings (`.vcxproj` and `.slnx` use CRLF), tab indentation.
 
 ## What is converted and how
@@ -916,8 +941,7 @@ round trip (the triangle positions are preserved).
 
 ## Third-party licenses
 
-The bundled Microsoft glTF-SDK and RapidJSON are under the MIT license, see `GlbToMesh\glTF-SDK\LICENSE` and
-`GlbToMesh\glTF-SDK\thirdPartyNotices.txt`.
+The bundled cgltf library (version 1.15) is under the MIT license, see `GlbToMesh\cgltf\LICENSE`.
 
 ---
 

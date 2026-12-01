@@ -1,36 +1,32 @@
 ﻿/**
  * @file      GltfLoader.cpp
  * @author    Lubomír Tomandl (info@web-data.cz)
- * @brief     Načtení souborů glTF/GLB pomocí Microsoft glTF-SDK do paměťového modelu (viz GltfScene.h)
+ * @brief     Načtení souborů glTF/GLB pomocí knihovny cgltf do paměťového modelu (viz GltfScene.h)
  * @version   1.0
  *
  * @copyright (c) Lubomír Tomandl - Angry Developer Studio
  *
- * Čtení akcesorů přes SDK (ReadBinaryData) vyžaduje přesný typ složky, proto se každý akcesor přečte ve své skutečné podobě
- * a převede na float (včetně příznaku normalized). Tím se zvládnou i kvantizované atributy (KHR_mesh_quantization). Soubor
- * glTF smí odkazovat na další soubory jen relativními cestami uvnitř svého adresáře, ne na absolutní cesty ani na ".." (přečtený
- * obsah by se jinak mohl dostat do výstupních souborů textur).
+ * Akcesory čte cgltf (cgltf_accessor_unpack_floats) včetně kvantizovaných a normalizovaných hodnot (KHR_mesh_quantization)
+ * a řídkých akcesorů. Soubory načítá tento modul sám (cesty Unicode). Soubor glTF smí odkazovat na další soubory jen
+ * relativními cestami uvnitř svého adresáře, ne na absolutní cesty ani na ".." (přečtený obsah by se jinak mohl dostat
+ * do výstupních souborů textur).
  */
 
 // Hlavičkové soubory C++
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
 
-// Hlavičkové soubory knihovny Microsoft glTF-SDK
-#include <glTF-SDK/Inc/Deserialize.h>
-#include <glTF-SDK/Inc/Document.h>
-#include <glTF-SDK/Inc/ExtensionsKHR.h>
-#include <glTF-SDK/Inc/GLBResourceReader.h>
-#include <glTF-SDK/Inc/GLTF.h>
-#include <glTF-SDK/Inc/GLTFResourceReader.h>
-#include <glTF-SDK/Inc/IStreamReader.h>
-#include <glTF-SDK/RapidJson/document.h>
+// Hlavičkové soubory knihovny cgltf
+#include <cgltf/cgltf.h>
 
 // Hlavičkové soubory projektu
 #include "GltfLoader.h"
@@ -39,7 +35,6 @@
 
 namespace Gltf {
 
-	namespace gltf = Microsoft::glTF;
 	namespace fs = std::filesystem;
 
 	namespace {
@@ -48,88 +43,171 @@ namespace Gltf {
 		constexpr size_t MAX_ACCESSOR_COUNT = size_t(1) << 27;
 
 		/// Odmítne akcesor s více prvky, než je MAX_ACCESSOR_COUNT
-		void CheckAccessorSize(const gltf::Accessor &accessor, const char *what)
+		void CheckAccessorSize(const cgltf_accessor &accessor, const char *what)
 		{
 			if (accessor.count > MAX_ACCESSOR_COUNT) {
 				throw std::runtime_error(std::string(what) + ": the accessor has too many elements (" + std::to_string(accessor.count) + ")");
 			}
 		}
 
-		/// Čtení souborů vedle dokumentu; nepovoluje cesty mimo adresář dokumentu
-		class FileStreamReader : public gltf::IStreamReader
+		/// Řetězec z cgltf (může být nullptr)
+		std::string Str(const char *text)
 		{
-		  public:
-			/// @param directory Adresář dokumentu glTF, vůči kterému se řeší relativní URI souborů
-			explicit FileStreamReader(fs::path directory) : directory(std::move(directory))
-			{
-			}
+			return text ? std::string(text) : std::string();
+		}
 
-			/// Otevře soubor, na který odkazuje URI (po dekódování procent); absolutní cesty a cesty s ".." odmítne
-			std::shared_ptr<std::istream> GetInputStream(const std::string &uri) const override
-			{
-				const fs::path relative = TextUtil::PathFromUtf8(TextUtil::PercentDecode(uri));
-
-				if (relative.empty() || relative.is_absolute() || relative.has_root_name() || relative.has_root_directory()) {
-					throw std::runtime_error("The file refers to the file '" + uri + "' by an absolute or empty path, which is not allowed");
-				}
-
-				for (const fs::path &part : relative) {
-
-					if (part == "..") {
-						throw std::runtime_error("The file refers to '" + uri + "' outside of its own directory, which is not allowed");
-					}
-				}
-
-				auto stream = std::make_shared<std::ifstream>(this->directory / relative, std::ios::binary);
-
-				if (!stream || !(*stream)) {
-					throw std::runtime_error("Unable to open the referenced file: " + uri);
-				}
-
-				return stream;
-			}
-
-		  private:
-			fs::path directory;
-		};
-
-		/// Počet složek jednoho prvku akcesoru (SCALAR = 1, VEC3 = 3, MAT4 = 16, ...)
-		size_t ComponentCount(gltf::AccessorType type)
+		/// Popis výsledku funkce cgltf pro chybová hlášení
+		const char *ResultText(cgltf_result result)
 		{
-			switch (type) {
-				case gltf::TYPE_SCALAR:
-					return 1;
-				case gltf::TYPE_VEC2:
-					return 2;
-				case gltf::TYPE_VEC3:
-					return 3;
-				case gltf::TYPE_VEC4:
-				case gltf::TYPE_MAT2:
-					return 4;
-				case gltf::TYPE_MAT3:
-					return 9;
-				case gltf::TYPE_MAT4:
-					return 16;
+			switch (result) {
+				case cgltf_result_data_too_short:
+					return "the data are shorter than they should be";
+				case cgltf_result_unknown_format:
+					return "unknown or unsupported format";
+				case cgltf_result_invalid_json:
+					return "invalid JSON";
+				case cgltf_result_invalid_gltf:
+					return "invalid glTF structure";
+				case cgltf_result_file_not_found:
+					return "a referenced file was not found";
+				case cgltf_result_io_error:
+					return "read error";
+				case cgltf_result_out_of_memory:
+					return "out of memory";
+				case cgltf_result_legacy_gltf:
+					return "glTF 1.0 is not supported";
 				default:
-					throw std::runtime_error("Unknown accessor type");
+					return "unknown error";
 			}
 		}
 
-		/// Přečte akcesor, hodnoty převede na float (normalized celá čísla do rozsahu 0 - 1 nebo -1 - 1)
-		template <typename T> std::vector<float> ReadConverted(const gltf::Document &doc, const gltf::GLTFResourceReader &reader, const gltf::Accessor &accessor, double divisor, bool isSigned)
+		/// Přečte celý soubor
+		std::vector<uint8_t> ReadWholeFile(const fs::path &path, const std::string &label)
 		{
-			const std::vector<T> raw = reader.ReadBinaryData<T>(doc, accessor);
-			std::vector<float> result(raw.size());
+			std::ifstream file(path, std::ios::binary | std::ios::ate);
 
-			for (size_t i = 0; i < raw.size(); ++i) {
-				double value = static_cast<double>(raw[i]);
+			if (!file) {
+				throw std::runtime_error("Unable to open " + label);
+			}
 
-				if (accessor.normalized) {
-					value = isSigned ? std::max(value / divisor, -1.0) : value / divisor;
+			const std::streamoff size = file.tellg();
+
+			if (size < 0) {
+				throw std::runtime_error("Unable to read " + label);
+			}
+
+			std::vector<uint8_t> data(static_cast<size_t>(size));
+			file.seekg(0);
+
+			if (!data.empty() && !file.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(data.size()))) {
+				throw std::runtime_error("Unable to read " + label);
+			}
+
+			return data;
+		}
+
+		/// Cesta k souboru, na který odkazuje URI (už bez kódování procent); absolutní cesty a cesty s ".." odmítne
+		fs::path ResolveReference(const fs::path &directory, const std::string &decodedUri)
+		{
+			const fs::path relative = TextUtil::PathFromUtf8(decodedUri);
+
+			if (relative.empty() || relative.is_absolute() || relative.has_root_name() || relative.has_root_directory()) {
+				throw std::runtime_error("The file refers to the file '" + decodedUri + "' by an absolute or empty path, which is not allowed");
+			}
+
+			for (const fs::path &part : relative) {
+
+				if (part == "..") {
+					throw std::runtime_error("The file refers to '" + decodedUri + "' outside of its own directory, which is not allowed");
+				}
+			}
+
+			return directory / relative;
+		}
+
+		/// Kontext čtení externích vyrovnávacích pamětí přes cgltf (FileOptions::user_data)
+		struct FileContext {
+			fs::path directory; // adresář dokumentu glTF
+			std::string error;	// důvod poslední chyby čtení (cgltf vrací jen kód)
+		};
+
+		/// Čtení souboru pro cgltf_load_buffers: cesta je URI bez kódování procent (viz Load); soubor musí mít aspoň *size bajtů
+		cgltf_result ReadFileCallback(const cgltf_memory_options *, const cgltf_file_options *options, const char *path, cgltf_size *size, void **data)
+		{
+			auto &context = *static_cast<FileContext *>(options->user_data);
+
+			try {
+				const std::vector<uint8_t> content = ReadWholeFile(ResolveReference(context.directory, path), std::string("the referenced file: ") + path);
+
+				if (*size > content.size()) {
+					throw std::runtime_error(std::string("The referenced file '") + path + "' is shorter than the buffer it contains");
 				}
 
-				result[i] = static_cast<float>(value);
+				const size_t length = *size ? static_cast<size_t>(*size) : content.size();
+				void *copy = std::malloc(length ? length : 1);
+
+				if (!copy) {
+					return cgltf_result_out_of_memory;
+				}
+
+				std::memcpy(copy, content.data(), length);
+				*size = length;
+				*data = copy;
+
+				return cgltf_result_success;
 			}
+			catch (const std::exception &ex) {
+				context.error = ex.what();
+
+				return cgltf_result_io_error;
+			}
+		}
+
+		/// Uvolnění dat přečtených přes ReadFileCallback
+		void ReleaseFileCallback(const cgltf_memory_options *, const cgltf_file_options *, void *data)
+		{
+			std::free(data);
+		}
+
+		/// Uvolnění dokumentu cgltf
+		struct DataDeleter {
+			void operator()(cgltf_data *data) const
+			{
+				cgltf_free(data);
+			}
+		};
+
+		/// Dekóduje data URI s base64 (data:...;base64,...)
+		std::vector<uint8_t> DecodeDataUri(const char *uri)
+		{
+			const char *comma = std::strchr(uri, ',');
+
+			if (!comma || comma - uri < 7 || std::strncmp(comma - 7, ";base64", 7) != 0) {
+				throw std::runtime_error("the data URI is not base64");
+			}
+
+			const char *base64 = comma + 1;
+			size_t length = std::strlen(base64);
+
+			while (length > 0 && base64[length - 1] == '=') {
+				--length;
+			}
+
+			const size_t size = length * 6 / 8;
+
+			if (size == 0) {
+				return {};
+			}
+
+			cgltf_options options = {};
+			void *decoded = nullptr;
+
+			if (cgltf_load_buffer_base64(&options, size, base64, &decoded) != cgltf_result_success) {
+				throw std::runtime_error("the data URI is not valid base64");
+			}
+
+			std::vector<uint8_t> result(static_cast<const uint8_t *>(decoded), static_cast<const uint8_t *>(decoded) + size);
+			std::free(decoded);
 
 			return result;
 		}
@@ -138,10 +216,10 @@ namespace Gltf {
 		class Loader
 		{
 		  public:
-			/// @param doc Načtený dokument glTF
-			/// @param reader Čtečka dat dokumentu (vyrovnávací paměti, obrázky)
+			/// @param data Načtený a zkontrolovaný dokument glTF (s načtenými vyrovnávacími pamětmi)
+			/// @param directory Adresář dokumentu (pro externí obrázky)
 			/// @param targetFormat Název výstupního formátu pro hlášení (musí přežít načítání)
-			Loader(const gltf::Document &doc, const gltf::GLTFResourceReader &reader, const std::string &targetFormat) : doc(doc), reader(reader), targetFormat(targetFormat)
+			Loader(const cgltf_data &data, fs::path directory, const std::string &targetFormat) : data(data), directory(std::move(directory)), targetFormat(targetFormat)
 			{
 			}
 
@@ -149,26 +227,34 @@ namespace Gltf {
 			Scene Run();
 
 		  private:
-			const gltf::Document &doc;
-			const gltf::GLTFResourceReader &reader;
+			const cgltf_data &data;
+			fs::path directory;
 			const std::string &targetFormat; // název výstupního formátu pro hlášení o rozšířeních, která neumí vyjádřit
 			Scene scene;
 			std::map<size_t, int> imageIndex; // index obrázku v dokumentu -> index v Scene::images (-1 = nelze načíst)
 
+			/// Index prvku v poli dokumentu (cgltf místo indexů používá ukazatele)
+			template <typename T> static int IndexOf(const T *item, const T *first)
+			{
+				return static_cast<int>(item - first);
+			}
+
 			/// Přečte akcesor do pole floatů; počet složek musí odpovídat očekávání (what pojmenovává atribut v chybových hlášeních)
-			std::vector<float> ReadFloats(const std::string &accessorId, size_t expectedComponents, const char *what) const;
+			std::vector<float> ReadFloats(const cgltf_accessor *accessor, size_t expectedComponents, const char *what) const;
 			/// Přečte akcesor s indexy do pole 32bitových indexů
-			std::vector<uint32_t> ReadIndices(const std::string &accessorId) const;
+			std::vector<uint32_t> ReadIndices(const cgltf_accessor &accessor) const;
+			/// Přečte data obrázku (z bufferView, data URI nebo externího souboru)
+			std::vector<uint8_t> ReadImageData(const cgltf_image &src) const;
 			/// Načte obrázek a vrátí jeho index v Scene::images; -1 = obrázek nelze použít
-			int LoadImage(const std::string &imageId);
+			int LoadImage(const cgltf_image *src);
 			/// Vytvoří odkaz na texturu materiálu (obrázek, sada UV, KHR_texture_transform); slot slouží jen k hlášení
-			TextureRef MakeTextureRef(const gltf::TextureInfo &info, const std::string &materialName, const char *slot);
+			TextureRef MakeTextureRef(const cgltf_texture_view &info, const std::string &materialName, const char *slot);
 			/// Načte materiály (metallic-roughness, specular-glossiness, unlit, síla emise)
 			void LoadMaterials();
 			/// Načte meshe: každý primitiv se rozloží na seznam trojúhelníků
 			void LoadMeshes();
 			/// Načte jeden primitiv; vrací false, pokud ho nelze použít (nejde o trojúhelníky, chybí pozice nebo je prázdný)
-			bool LoadPrimitive(const gltf::MeshPrimitive &src, const std::string &meshName, size_t primitiveIndex, Primitive &out);
+			bool LoadPrimitive(const cgltf_primitive &src, const std::string &meshName, size_t primitiveIndex, Primitive &out);
 			/// Načte uzly: rodiče, lokální matice, odkazy na mesh a skin a kořeny scény
 			void LoadNodes();
 			/// Načte skiny: klouby a inverzní bind matice
@@ -179,81 +265,87 @@ namespace Gltf {
 			void CheckExtensions() const;
 		};
 
-		std::vector<float> Loader::ReadFloats(const std::string &accessorId, size_t expectedComponents, const char *what) const
+		std::vector<float> Loader::ReadFloats(const cgltf_accessor *accessor, size_t expectedComponents, const char *what) const
 		{
-			const gltf::Accessor &accessor = this->doc.accessors.Get(accessorId);
-
-			if (ComponentCount(accessor.type) != expectedComponents) {
-				throw std::runtime_error(std::string(what) + ": the accessor has " + std::to_string(ComponentCount(accessor.type)) + " components, " + std::to_string(expectedComponents) + " expected");
+			if (!accessor) {
+				throw std::runtime_error(std::string(what) + ": the accessor is missing");
 			}
 
-			CheckAccessorSize(accessor, what);
+			const size_t components = cgltf_num_components(accessor->type);
 
-			std::vector<float> values;
-
-			switch (accessor.componentType) {
-				case gltf::COMPONENT_FLOAT:
-					values = this->reader.ReadBinaryData<float>(this->doc, accessor);
-					break;
-				case gltf::COMPONENT_BYTE:
-					values = ReadConverted<int8_t>(this->doc, this->reader, accessor, 127.0, true);
-					break;
-				case gltf::COMPONENT_UNSIGNED_BYTE:
-					values = ReadConverted<uint8_t>(this->doc, this->reader, accessor, 255.0, false);
-					break;
-				case gltf::COMPONENT_SHORT:
-					values = ReadConverted<int16_t>(this->doc, this->reader, accessor, 32767.0, true);
-					break;
-				case gltf::COMPONENT_UNSIGNED_SHORT:
-					values = ReadConverted<uint16_t>(this->doc, this->reader, accessor, 65535.0, false);
-					break;
-				case gltf::COMPONENT_UNSIGNED_INT:
-					values = ReadConverted<uint32_t>(this->doc, this->reader, accessor, 4294967295.0, false);
-					break;
-				default:
-					throw std::runtime_error(std::string(what) + ": unsupported accessor component type");
+			if (components != expectedComponents) {
+				throw std::runtime_error(std::string(what) + ": the accessor has " + std::to_string(components) + " components, " + std::to_string(expectedComponents) + " expected");
 			}
 
-			if (values.size() != accessor.count * expectedComponents) {
-				throw std::runtime_error(std::string(what) + ": the accessor data have an unexpected size");
+			CheckAccessorSize(*accessor, what);
+
+			const bool isSigned = accessor->component_type == cgltf_component_type_r_8 || accessor->component_type == cgltf_component_type_r_16;
+
+			if (accessor->normalized && accessor->component_type == cgltf_component_type_r_32u) {
+				throw std::runtime_error(std::string(what) + ": normalized unsigned int accessors are not allowed by glTF");
 			}
 
-			for (const float v : values) {
+			if (accessor->component_type == cgltf_component_type_invalid) {
+				throw std::runtime_error(std::string(what) + ": unsupported accessor component type");
+			}
+
+			std::vector<float> values(accessor->count * expectedComponents);
+
+			if (cgltf_accessor_unpack_floats(accessor, values.data(), values.size()) != values.size()) {
+				throw std::runtime_error(std::string(what) + ": the accessor data cannot be read");
+			}
+
+			for (float &v : values) {
 
 				if (!std::isfinite(v)) {
 					throw std::runtime_error(std::string(what) + ": the accessor contains a value that is not finite");
+				}
+
+				// Normalizovaná celá čísla se znaménkem: nejmenší hodnota (-128, -32768) dává podle specifikace -1
+				if (accessor->normalized && isSigned) {
+					v = std::max(v, -1.0f);
 				}
 			}
 
 			return values;
 		}
 
-		std::vector<uint32_t> Loader::ReadIndices(const std::string &accessorId) const
+		std::vector<uint32_t> Loader::ReadIndices(const cgltf_accessor &accessor) const
 		{
-			const gltf::Accessor &accessor = this->doc.accessors.Get(accessorId);
-
-			if (accessor.type != gltf::TYPE_SCALAR) {
+			if (accessor.type != cgltf_type_scalar) {
 				throw std::runtime_error("Indices: the accessor is not a scalar");
+			}
+
+			if (accessor.component_type != cgltf_component_type_r_8u && accessor.component_type != cgltf_component_type_r_16u && accessor.component_type != cgltf_component_type_r_32u) {
+				throw std::runtime_error("Indices: unsupported component type (unsigned byte, short or int expected)");
 			}
 
 			CheckAccessorSize(accessor, "Indices");
 
-			switch (accessor.componentType) {
-				case gltf::COMPONENT_UNSIGNED_BYTE: {
-					const auto raw = this->reader.ReadBinaryData<uint8_t>(this->doc, accessor);
+			std::vector<uint32_t> indices(accessor.count);
 
-					return std::vector<uint32_t>(raw.begin(), raw.end());
-				}
-				case gltf::COMPONENT_UNSIGNED_SHORT: {
-					const auto raw = this->reader.ReadBinaryData<uint16_t>(this->doc, accessor);
-
-					return std::vector<uint32_t>(raw.begin(), raw.end());
-				}
-				case gltf::COMPONENT_UNSIGNED_INT:
-					return this->reader.ReadBinaryData<uint32_t>(this->doc, accessor);
-				default:
-					throw std::runtime_error("Indices: unsupported component type (unsigned byte, short or int expected)");
+			if (indices.empty()) {
+				return indices;
 			}
+
+			// Řídký akcesor nebo akcesor bez bufferView cgltf_accessor_unpack_indices nečte: hodnoty přes floaty (indexy < MAX_ACCESSOR_COUNT jsou přesné)
+			if (accessor.is_sparse || !accessor.buffer_view) {
+				std::vector<float> values(accessor.count);
+
+				if (cgltf_accessor_unpack_floats(&accessor, values.data(), values.size()) != values.size()) {
+					throw std::runtime_error("Indices: the accessor data cannot be read");
+				}
+
+				std::transform(values.begin(), values.end(), indices.begin(), [](float v) { return static_cast<uint32_t>(v); });
+
+				return indices;
+			}
+
+			if (cgltf_accessor_unpack_indices(&accessor, indices.data(), sizeof(uint32_t), indices.size()) != indices.size()) {
+				throw std::runtime_error("Indices: the accessor data cannot be read");
+			}
+
+			return indices;
 		}
 
 		// -----------------------------------------------------------------------------------------------------------
@@ -269,21 +361,10 @@ namespace Gltf {
 			return TextUtil::PathFromUtf8(TextUtil::PercentDecode(uri));
 		}
 
-		/// Zkopíruje barvu RGBA do pole
-		void CopyColor(const gltf::Color4 &color, float (&out)[4])
+		/// Zkopíruje barvu (RGB nebo RGBA) do pole
+		template <size_t N> void CopyColor(const cgltf_float (&color)[N], float (&out)[N])
 		{
-			out[0] = color.r;
-			out[1] = color.g;
-			out[2] = color.b;
-			out[3] = color.a;
-		}
-
-		/// Zkopíruje barvu RGB do pole
-		void CopyColor(const gltf::Color3 &color, float (&out)[3])
-		{
-			out[0] = color.r;
-			out[1] = color.g;
-			out[2] = color.b;
+			std::copy(color, color + N, out);
 		}
 
 		/// Přípona souboru podle obsahu (podpis souboru), jinak podle typu MIME nebo přípony v URI
@@ -342,32 +423,58 @@ namespace Gltf {
 			return std::string();
 		}
 
-		int Loader::LoadImage(const std::string &imageId)
+		std::vector<uint8_t> Loader::ReadImageData(const cgltf_image &src) const
 		{
-			if (imageId.empty()) {
+			if (src.buffer_view) {
+				const uint8_t *bytes = cgltf_buffer_view_data(src.buffer_view);
+
+				if (!bytes) {
+					throw std::runtime_error("its buffer view has no data");
+				}
+
+				return std::vector<uint8_t>(bytes, bytes + src.buffer_view->size);
+			}
+
+			if (!src.uri || !*src.uri) {
+				throw std::runtime_error("it has neither a URI nor a buffer view");
+			}
+
+			if (std::strncmp(src.uri, "data:", 5) == 0) {
+				return DecodeDataUri(src.uri);
+			}
+
+			const std::string decoded = TextUtil::PercentDecode(src.uri);
+
+			return ReadWholeFile(ResolveReference(this->directory, decoded), "the referenced file: " + decoded);
+		}
+
+		int Loader::LoadImage(const cgltf_image *src)
+		{
+			if (!src) {
 				return -1;
 			}
 
-			const size_t docIndex = this->doc.images.GetIndex(imageId);
+			const size_t docIndex = static_cast<size_t>(IndexOf(src, this->data.images));
 			const auto cached = this->imageIndex.find(docIndex);
 
 			if (cached != this->imageIndex.end()) {
 				return cached->second;
 			}
 
-			const gltf::Image &src = this->doc.images.Get(docIndex);
+			const std::string name = Str(src->name);
+			const std::string uri = Str(src->uri);
 			Image image;
 
 			// Nepoužitelný obrázek: varování a záznam do cache, aby se hlásil jen jednou
 			const auto fail = [&](const std::string &problem) {
-				Log::Warn("Image '" + (src.name.empty() ? imageId : src.name) + "' " + problem + " - materials using it are exported without the texture.");
+				Log::Warn("Image '" + (name.empty() ? std::to_string(docIndex) : name) + "' " + problem + " - materials using it are exported without the texture.");
 				this->imageIndex[docIndex] = -1;
 
 				return -1;
 			};
 
 			try {
-				image.data = this->reader.ReadBinaryData(this->doc, src);
+				image.data = this->ReadImageData(*src);
 			}
 			catch (const std::exception &ex) {
 				return fail(std::string("cannot be read (") + ex.what() + ")");
@@ -377,12 +484,12 @@ namespace Gltf {
 				return fail("is empty");
 			}
 
-			image.extension = DetectExtension(image.data, src.mimeType, src.uri);
+			image.extension = DetectExtension(image.data, Str(src->mime_type), uri);
 
-			if (!src.name.empty()) {
-				image.name = src.name;
+			if (!name.empty()) {
+				image.name = name;
 			}
-			else if (const auto path = ExternalUriPath(src.uri)) {
+			else if (const auto path = ExternalUriPath(uri)) {
 				image.name = TextUtil::PathToUtf8(path->stem());
 			}
 
@@ -393,90 +500,83 @@ namespace Gltf {
 			return index;
 		}
 
-		TextureRef Loader::MakeTextureRef(const gltf::TextureInfo &info, const std::string &materialName, const char *slot)
+		TextureRef Loader::MakeTextureRef(const cgltf_texture_view &info, const std::string &materialName, const char *slot)
 		{
 			TextureRef ref;
 
-			if (info.textureId.empty()) {
+			if (!info.texture) {
 				return ref;
 			}
 
-			const gltf::Texture &texture = this->doc.textures.Get(info.textureId);
-			ref.texCoord = info.texCoord;
+			ref.texCoord = static_cast<size_t>(std::max(info.texcoord, 0));
 
-			if (info.HasExtension<gltf::KHR::TextureInfos::TextureTransform>()) {
-				const auto &tt = info.GetExtension<gltf::KHR::TextureInfos::TextureTransform>();
+			if (info.has_transform) {
+				const cgltf_texture_transform &tt = info.transform;
 				ref.hasTransform = true;
-				ref.offset[0] = tt.offset.x;
-				ref.offset[1] = tt.offset.y;
+				ref.offset[0] = tt.offset[0];
+				ref.offset[1] = tt.offset[1];
 				ref.rotation = tt.rotation;
-				ref.scale[0] = tt.scale.x;
-				ref.scale[1] = tt.scale.y;
+				ref.scale[0] = tt.scale[0];
+				ref.scale[1] = tt.scale[1];
 
-				if (tt.texCoord) {
-					ref.texCoord = tt.texCoord.Get();
+				if (tt.has_texcoord) {
+					ref.texCoord = static_cast<size_t>(std::max(tt.texcoord, 0));
 				}
 			}
 
-			if (texture.imageId.empty()) {
+			if (!info.texture->image) {
 				Log::Warn("Material '" + materialName + "': the " + slot + " texture has no image (an unsupported texture extension?) - exported without it.");
 
 				return ref;
 			}
 
-			ref.image = this->LoadImage(texture.imageId);
+			ref.image = this->LoadImage(info.texture->image);
 
 			return ref;
 		}
 
 		void Loader::LoadMaterials()
 		{
-			for (const gltf::Material &src : this->doc.materials.Elements()) {
+			for (size_t i = 0; i < this->data.materials_count; ++i) {
+				const cgltf_material &src = this->data.materials[i];
 				Material m;
-				m.name = src.name;
+				m.name = Str(src.name);
 
-				const auto &pbr = src.metallicRoughness;
-				CopyColor(pbr.baseColorFactor, m.baseColor);
-				m.metallic = pbr.metallicFactor;
-				m.roughness = pbr.roughnessFactor;
-				CopyColor(src.emissiveFactor, m.emissive);
-				m.alphaMode = src.alphaMode == gltf::ALPHA_BLEND ? AlphaMode::Blend : (src.alphaMode == gltf::ALPHA_MASK ? AlphaMode::Mask : AlphaMode::Opaque);
-				m.alphaCutoff = src.alphaCutoff;
-				m.doubleSided = src.doubleSided;
-				m.unlit = src.HasExtension<gltf::KHR::Materials::Unlit>();
+				const cgltf_pbr_metallic_roughness &pbr = src.pbr_metallic_roughness;
+				CopyColor(pbr.base_color_factor, m.baseColor);
+				m.metallic = pbr.metallic_factor;
+				m.roughness = pbr.roughness_factor;
+				CopyColor(src.emissive_factor, m.emissive);
+				m.alphaMode = src.alpha_mode == cgltf_alpha_mode_blend ? AlphaMode::Blend : (src.alpha_mode == cgltf_alpha_mode_mask ? AlphaMode::Mask : AlphaMode::Opaque);
+				m.alphaCutoff = src.alpha_cutoff;
+				m.doubleSided = src.double_sided != 0;
+				m.unlit = src.unlit != 0;
 
-				const auto strength = src.extensions.find("KHR_materials_emissive_strength");
+				if (src.has_emissive_strength) {
+					const double factor = src.emissive_strength.emissive_strength;
 
-				if (strength != src.extensions.end()) {
-					rapidjson::Document json;
-					json.Parse(strength->second.c_str());
+					if (std::isfinite(factor) && factor >= 0.0) {
 
-					if (!json.HasParseError() && json.IsObject() && json.HasMember("emissiveStrength") && json["emissiveStrength"].IsNumber()) {
-						const double factor = json["emissiveStrength"].GetDouble();
-
-						if (std::isfinite(factor) && factor >= 0.0) {
-
-							for (float &c : m.emissive) {
-								c = static_cast<float>(c * factor);
-							}
+						for (float &c : m.emissive) {
+							c = static_cast<float>(c * factor);
 						}
 					}
 				}
 
-				m.baseColorTexture = this->MakeTextureRef(pbr.baseColorTexture, m.name, "base color");
-				m.normalTexture = this->MakeTextureRef(src.normalTexture, m.name, "normal");
-				m.emissiveTexture = this->MakeTextureRef(src.emissiveTexture, m.name, "emissive");
-				m.metallicRoughnessTexture = this->MakeTextureRef(pbr.metallicRoughnessTexture, m.name, "metallic-roughness");
-				m.occlusionTexture = this->MakeTextureRef(src.occlusionTexture, m.name, "occlusion");
+				m.baseColorTexture = this->MakeTextureRef(pbr.base_color_texture, m.name, "base color");
+				m.normalTexture = this->MakeTextureRef(src.normal_texture, m.name, "normal");
+				m.emissiveTexture = this->MakeTextureRef(src.emissive_texture, m.name, "emissive");
+				m.metallicRoughnessTexture = this->MakeTextureRef(pbr.metallic_roughness_texture, m.name, "metallic-roughness");
+				m.occlusionTexture = this->MakeTextureRef(src.occlusion_texture, m.name, "occlusion");
 
-				if (src.HasExtension<gltf::KHR::Materials::PBRSpecularGlossiness>()) {
-					const auto &sg = src.GetExtension<gltf::KHR::Materials::PBRSpecularGlossiness>();
+				if (src.has_pbr_specular_glossiness) {
+					const cgltf_pbr_specular_glossiness &sg = src.pbr_specular_glossiness;
 					m.specularGlossiness = true;
-					CopyColor(sg.diffuseFactor, m.baseColor);
-					CopyColor(sg.specularFactor, m.specular);
-					m.glossiness = sg.glossinessFactor;
-					m.baseColorTexture = this->MakeTextureRef(sg.diffuseTexture, m.name, "diffuse");
-					m.specularGlossinessTexture = this->MakeTextureRef(sg.specularGlossinessTexture, m.name, "specular-glossiness");
+					CopyColor(sg.diffuse_factor, m.baseColor);
+					CopyColor(sg.specular_factor, m.specular);
+					m.glossiness = sg.glossiness_factor;
+					m.baseColorTexture = this->MakeTextureRef(sg.diffuse_texture, m.name, "diffuse");
+					m.specularGlossinessTexture = this->MakeTextureRef(sg.specular_glossiness_texture, m.name, "specular-glossiness");
 				}
 
 				this->scene.materials.push_back(std::move(m));
@@ -486,54 +586,57 @@ namespace Gltf {
 		// -----------------------------------------------------------------------------------------------------------
 		// Geometrie
 
-		bool Loader::LoadPrimitive(const gltf::MeshPrimitive &src, const std::string &meshName, size_t primitiveIndex, Primitive &out)
+		bool Loader::LoadPrimitive(const cgltf_primitive &src, const std::string &meshName, size_t primitiveIndex, Primitive &out)
 		{
 			const std::string label = "Mesh '" + meshName + "' primitive " + std::to_string(primitiveIndex);
 
-			if (src.mode != gltf::MESH_TRIANGLES && src.mode != gltf::MESH_TRIANGLE_STRIP && src.mode != gltf::MESH_TRIANGLE_FAN) {
+			if (src.type != cgltf_primitive_type_triangles && src.type != cgltf_primitive_type_triangle_strip && src.type != cgltf_primitive_type_triangle_fan) {
 				Log::Warn(label + " is not made of triangles (points or lines) - skipped.");
 
 				return false;
 			}
 
-			if (!src.HasAttribute(gltf::ACCESSOR_POSITION)) {
+			const cgltf_accessor *position = cgltf_find_accessor(&src, cgltf_attribute_type_position, 0);
+
+			if (!position) {
 				Log::Warn(label + " has no positions - skipped.");
 
 				return false;
 			}
 
-			if (!src.targets.empty()) {
+			if (src.targets_count > 0) {
 				++this->scene.morphTargetPrimitives;
 			}
 
-			out.positions = this->ReadFloats(src.GetAttributeAccessorId(gltf::ACCESSOR_POSITION), 3, "POSITION");
+			out.positions = this->ReadFloats(position, 3, "POSITION");
 			out.vertexCount = out.positions.size() / 3;
 
 			if (out.vertexCount == 0) {
 				return false;
 			}
 
-			const auto optional = [&](const char *name, size_t components, std::vector<float> &target) {
-				if (!src.HasAttribute(name)) {
+			const auto optional = [&](cgltf_attribute_type type, cgltf_int set, const char *name, size_t components, std::vector<float> &target) {
+				const cgltf_accessor *accessor = cgltf_find_accessor(&src, type, set);
+
+				if (!accessor) {
 					return;
 				}
 
-				target = this->ReadFloats(src.GetAttributeAccessorId(name), components, name);
+				target = this->ReadFloats(accessor, components, name);
 
 				if (target.size() != out.vertexCount * components) {
 					throw std::runtime_error(label + ": the attribute " + name + " has a different number of vertices than POSITION");
 				}
 			};
 
-			optional(gltf::ACCESSOR_NORMAL, 3, out.normals);
-			optional(gltf::ACCESSOR_TANGENT, 4, out.tangents);
-			optional(gltf::ACCESSOR_TEXCOORD_0, 2, out.texCoords);
+			optional(cgltf_attribute_type_normal, 0, "NORMAL", 3, out.normals);
+			optional(cgltf_attribute_type_tangent, 0, "TANGENT", 4, out.tangents);
+			optional(cgltf_attribute_type_texcoord, 0, "TEXCOORD_0", 2, out.texCoords);
 
 			// Barvy: vec3 nebo vec4
-			if (src.HasAttribute(gltf::ACCESSOR_COLOR_0)) {
-				const std::string &id = src.GetAttributeAccessorId(gltf::ACCESSOR_COLOR_0);
-				const bool rgb = this->doc.accessors.Get(id).type == gltf::TYPE_VEC3;
-				const std::vector<float> raw = this->ReadFloats(id, rgb ? 3 : 4, gltf::ACCESSOR_COLOR_0);
+			if (const cgltf_accessor *color = cgltf_find_accessor(&src, cgltf_attribute_type_color, 0)) {
+				const bool rgb = color->type == cgltf_type_vec3;
+				const std::vector<float> raw = this->ReadFloats(color, rgb ? 3 : 4, "COLOR_0");
 
 				if (raw.size() != out.vertexCount * (rgb ? 3 : 4)) {
 					throw std::runtime_error(label + ": the attribute COLOR_0 has a different number of vertices than POSITION");
@@ -550,14 +653,18 @@ namespace Gltf {
 			}
 
 			// Kosti: až dvě sady po čtyřech vlivech, zůstane čtyři nejsilnější
-			if (src.HasAttribute(gltf::ACCESSOR_JOINTS_0) && src.HasAttribute(gltf::ACCESSOR_WEIGHTS_0)) {
-				std::vector<float> joints[2], weights[2];
-				optional(gltf::ACCESSOR_JOINTS_0, 4, joints[0]);
-				optional(gltf::ACCESSOR_WEIGHTS_0, 4, weights[0]);
+			const auto hasSet = [&src](cgltf_int set) {
+				return cgltf_find_accessor(&src, cgltf_attribute_type_joints, set) && cgltf_find_accessor(&src, cgltf_attribute_type_weights, set);
+			};
 
-				if (src.HasAttribute("JOINTS_1") && src.HasAttribute("WEIGHTS_1")) {
-					optional("JOINTS_1", 4, joints[1]);
-					optional("WEIGHTS_1", 4, weights[1]);
+			if (hasSet(0)) {
+				std::vector<float> joints[2], weights[2];
+				optional(cgltf_attribute_type_joints, 0, "JOINTS_0", 4, joints[0]);
+				optional(cgltf_attribute_type_weights, 0, "WEIGHTS_0", 4, weights[0]);
+
+				if (hasSet(1)) {
+					optional(cgltf_attribute_type_joints, 1, "JOINTS_1", 4, joints[1]);
+					optional(cgltf_attribute_type_weights, 1, "WEIGHTS_1", 4, weights[1]);
 				}
 
 				out.joints.assign(out.vertexCount * 4, 0);
@@ -610,8 +717,8 @@ namespace Gltf {
 			// Trojúhelníky
 			std::vector<uint32_t> indices;
 
-			if (!src.indicesAccessorId.empty()) {
-				indices = this->ReadIndices(src.indicesAccessorId);
+			if (src.indices) {
+				indices = this->ReadIndices(*src.indices);
 			}
 			else {
 				indices.resize(out.vertexCount);
@@ -636,13 +743,13 @@ namespace Gltf {
 				}
 			};
 
-			if (src.mode == gltf::MESH_TRIANGLES) {
+			if (src.type == cgltf_primitive_type_triangles) {
 
 				for (size_t i = 0; i + 2 < indices.size(); i += 3) {
 					addTriangle(indices[i], indices[i + 1], indices[i + 2]);
 				}
 			}
-			else if (src.mode == gltf::MESH_TRIANGLE_STRIP) {
+			else if (src.type == cgltf_primitive_type_triangle_strip) {
 
 				for (size_t i = 0; i + 2 < indices.size(); ++i) {
 
@@ -668,8 +775,8 @@ namespace Gltf {
 				return false;
 			}
 
-			if (!src.materialId.empty()) {
-				out.material = static_cast<int>(this->doc.materials.GetIndex(src.materialId));
+			if (src.material) {
+				out.material = IndexOf(src.material, this->data.materials);
 			}
 
 			return true;
@@ -677,14 +784,15 @@ namespace Gltf {
 
 		void Loader::LoadMeshes()
 		{
-			for (const gltf::Mesh &src : this->doc.meshes.Elements()) {
+			for (size_t m = 0; m < this->data.meshes_count; ++m) {
+				const cgltf_mesh &src = this->data.meshes[m];
 				Mesh mesh;
-				mesh.name = src.name;
+				mesh.name = Str(src.name);
 
-				for (size_t p = 0; p < src.primitives.size(); ++p) {
+				for (size_t p = 0; p < src.primitives_count; ++p) {
 					Primitive primitive;
 
-					if (this->LoadPrimitive(src.primitives[p], src.name.empty() ? src.id : src.name, p, primitive)) {
+					if (this->LoadPrimitive(src.primitives[p], mesh.name.empty() ? std::to_string(m) : mesh.name, p, primitive)) {
 						mesh.primitives.push_back(std::move(primitive));
 					}
 				}
@@ -698,26 +806,25 @@ namespace Gltf {
 
 		void Loader::LoadNodes()
 		{
-			const auto &nodes = this->doc.nodes.Elements();
-			this->scene.nodes.resize(nodes.size());
+			this->scene.nodes.resize(this->data.nodes_count);
 
-			for (size_t i = 0; i < nodes.size(); ++i) {
-				const gltf::Node &src = nodes[i];
+			for (size_t i = 0; i < this->data.nodes_count; ++i) {
+				const cgltf_node &src = this->data.nodes[i];
 				Node &node = this->scene.nodes[i];
-				node.name = src.name;
+				node.name = Str(src.name);
 
-				if (src.GetTransformationType() == gltf::TRANSFORMATION_MATRIX) {
+				if (src.has_matrix) {
 
 					for (size_t k = 0; k < 16; ++k) {
-						node.local[k] = static_cast<double>(src.matrix.values[k]);
+						node.local[k] = static_cast<double>(src.matrix[k]);
 					}
 
 					MathUtil::Decompose(node.local, node.translation, node.rotation, node.scale);
 				}
 				else {
-					node.translation = {src.translation.x, src.translation.y, src.translation.z};
-					node.rotation = MathUtil::NormalizeQuat({src.rotation.x, src.rotation.y, src.rotation.z, src.rotation.w});
-					node.scale = {src.scale.x, src.scale.y, src.scale.z};
+					node.translation = {src.translation[0], src.translation[1], src.translation[2]};
+					node.rotation = MathUtil::NormalizeQuat({src.rotation[0], src.rotation[1], src.rotation[2], src.rotation[3]});
+					node.scale = {src.scale[0], src.scale[1], src.scale[2]};
 					node.local = MathUtil::Compose(node.translation, node.rotation, node.scale);
 				}
 
@@ -725,16 +832,16 @@ namespace Gltf {
 					throw std::runtime_error("Node " + std::to_string(i) + " has a transformation that is not finite");
 				}
 
-				if (!src.meshId.empty()) {
-					node.mesh = static_cast<int>(this->doc.meshes.GetIndex(src.meshId));
+				if (src.mesh) {
+					node.mesh = IndexOf(src.mesh, this->data.meshes);
 				}
 
-				if (!src.skinId.empty()) {
-					node.skin = static_cast<int>(this->doc.skins.GetIndex(src.skinId));
+				if (src.skin) {
+					node.skin = IndexOf(src.skin, this->data.skins);
 				}
 
-				for (const std::string &childId : src.children) {
-					node.children.push_back(static_cast<int>(this->doc.nodes.GetIndex(childId)));
+				for (size_t c = 0; c < src.children_count; ++c) {
+					node.children.push_back(IndexOf(src.children[c], this->data.nodes));
 				}
 			}
 
@@ -767,18 +874,13 @@ namespace Gltf {
 			}
 
 			// Vybraná scéna: výchozí, jinak první; bez scén všechny kořeny
-			std::string sceneId = this->doc.defaultSceneId;
+			const cgltf_scene *selected = this->data.scene ? this->data.scene : (this->data.scenes_count > 0 ? &this->data.scenes[0] : nullptr);
 
-			if (sceneId.empty() && this->doc.scenes.Size() > 0) {
-				sceneId = this->doc.scenes.Elements().front().id;
-			}
+			if (selected) {
+				this->scene.name = Str(selected->name);
 
-			if (!sceneId.empty()) {
-				const gltf::Scene &selected = this->doc.scenes.Get(sceneId);
-				this->scene.name = selected.name;
-
-				for (const std::string &id : selected.nodes) {
-					this->scene.roots.push_back(static_cast<int>(this->doc.nodes.GetIndex(id)));
+				for (size_t n = 0; n < selected->nodes_count; ++n) {
+					this->scene.roots.push_back(IndexOf(selected->nodes[n], this->data.nodes));
 				}
 			}
 			else {
@@ -794,21 +896,22 @@ namespace Gltf {
 
 		void Loader::LoadSkins()
 		{
-			for (const gltf::Skin &src : this->doc.skins.Elements()) {
+			for (size_t s = 0; s < this->data.skins_count; ++s) {
+				const cgltf_skin &src = this->data.skins[s];
 				Skin skin;
-				skin.name = src.name;
+				skin.name = Str(src.name);
 
-				for (const std::string &id : src.jointIds) {
-					skin.joints.push_back(static_cast<int>(this->doc.nodes.GetIndex(id)));
+				for (size_t j = 0; j < src.joints_count; ++j) {
+					skin.joints.push_back(IndexOf(src.joints[j], this->data.nodes));
 				}
 
 				skin.inverseBind.assign(skin.joints.size(), MathUtil::Identity());
 
-				if (!src.inverseBindMatricesAccessorId.empty()) {
-					const std::vector<float> values = this->ReadFloats(src.inverseBindMatricesAccessorId, 16, "inverseBindMatrices");
+				if (src.inverse_bind_matrices) {
+					const std::vector<float> values = this->ReadFloats(src.inverse_bind_matrices, 16, "inverseBindMatrices");
 
 					if (values.size() < skin.joints.size() * 16) {
-						throw std::runtime_error("Skin '" + src.name + "' has fewer inverse bind matrices than joints");
+						throw std::runtime_error("Skin '" + skin.name + "' has fewer inverse bind matrices than joints");
 					}
 
 					for (size_t j = 0; j < skin.joints.size(); ++j) {
@@ -825,30 +928,36 @@ namespace Gltf {
 
 		void Loader::LoadAnimations()
 		{
-			size_t animationIndex = 0;
-
-			for (const gltf::Animation &src : this->doc.animations.Elements()) {
+			for (size_t a = 0; a < this->data.animations_count; ++a) {
+				const cgltf_animation &src = this->data.animations[a];
 				Animation animation;
-				animation.name = src.name;
+				animation.name = Str(src.name);
 
-				for (const gltf::AnimationChannel &channel : src.channels.Elements()) {
+				for (size_t c = 0; c < src.channels_count; ++c) {
+					const cgltf_animation_channel &channel = src.channels[c];
+					const cgltf_animation_path_type path = channel.target_path;
 
-					if (channel.target.nodeId.empty() || channel.target.path == gltf::TARGET_WEIGHTS || channel.target.path == gltf::TARGET_UNKNOWN) {
+					if (!channel.target_node || (path != cgltf_animation_path_type_translation && path != cgltf_animation_path_type_rotation && path != cgltf_animation_path_type_scale)) {
 						++this->scene.skippedChannels;
 						continue;
 					}
 
-					const gltf::AnimationSampler &sampler = src.samplers.Get(channel.samplerId);
-					Channel out;
-					out.node = static_cast<int>(this->doc.nodes.GetIndex(channel.target.nodeId));
-					out.path = channel.target.path == gltf::TARGET_TRANSLATION ? Path::Translation : (channel.target.path == gltf::TARGET_ROTATION ? Path::Rotation : Path::Scale);
-					out.interpolation = sampler.interpolation == gltf::INTERPOLATION_STEP ? Interpolation::Step : (sampler.interpolation == gltf::INTERPOLATION_CUBICSPLINE ? Interpolation::CubicSpline : Interpolation::Linear);
+					const std::string label = "Animation " + std::to_string(a) + " ('" + animation.name + "')";
+					const cgltf_animation_sampler *sampler = channel.sampler;
 
-					const std::string label = "Animation " + std::to_string(animationIndex) + " ('" + src.name + "')";
+					if (!sampler || !sampler->input || !sampler->output) {
+						throw std::runtime_error(label + ": a channel has no sampler or the sampler has no input or output");
+					}
+
+					Channel out;
+					out.node = IndexOf(channel.target_node, this->data.nodes);
+					out.path = path == cgltf_animation_path_type_translation ? Path::Translation : (path == cgltf_animation_path_type_rotation ? Path::Rotation : Path::Scale);
+					out.interpolation = sampler->interpolation == cgltf_interpolation_type_step ? Interpolation::Step : (sampler->interpolation == cgltf_interpolation_type_cubic_spline ? Interpolation::CubicSpline : Interpolation::Linear);
+
 					const size_t stride = out.path == Path::Rotation ? 4 : 3;
 
-					out.times = this->ReadFloats(sampler.inputAccessorId, 1, "animation input");
-					out.values = this->ReadFloats(sampler.outputAccessorId, stride, "animation output");
+					out.times = this->ReadFloats(sampler->input, 1, "animation input");
+					out.values = this->ReadFloats(sampler->output, stride, "animation output");
 
 					const size_t expected = out.times.size() * stride * (out.interpolation == Interpolation::CubicSpline ? 3 : 1);
 
@@ -868,7 +977,6 @@ namespace Gltf {
 				}
 
 				this->scene.animations.push_back(std::move(animation));
-				++animationIndex;
 			}
 		}
 
@@ -886,7 +994,9 @@ namespace Gltf {
 				"KHR_materials_diffuse_transmission", "KHR_materials_volume_scatter", "KHR_xmp_json_ld",
 			};
 
-			for (const std::string &name : this->doc.extensionsRequired) {
+			const std::set<std::string> required(this->data.extensions_required, this->data.extensions_required + this->data.extensions_required_count);
+
+			for (const std::string &name : required) {
 
 				if (supported.find(name) != supported.end()) {
 					continue;
@@ -899,9 +1009,11 @@ namespace Gltf {
 				Log::Warn("The file requires the extension " + name + ", which " + targetFormat + " cannot express - it is ignored (the geometry, skeleton and animations are converted).");
 			}
 
-			for (const std::string &name : this->doc.extensionsUsed) {
+			const std::set<std::string> used(this->data.extensions_used, this->data.extensions_used + this->data.extensions_used_count);
 
-				if (supported.find(name) == supported.end() && this->doc.extensionsRequired.find(name) == this->doc.extensionsRequired.end()) {
+			for (const std::string &name : used) {
+
+				if (supported.find(name) == supported.end() && required.find(name) == required.end()) {
 					Log::Detail("The extension " + name + " is used by the file but not supported - ignored.");
 				}
 			}
@@ -928,54 +1040,43 @@ namespace Gltf {
 			throw std::runtime_error("The input file does not exist: " + TextUtil::PathToUtf8(path));
 		}
 
-		// Soubor se pozná podle podpisu "glTF", přípona rozhoduje jen o případné chybě
-		char magic[4] = {};
+		const std::string label = TextUtil::PathToUtf8(path);
 
-		{
-			std::ifstream probe(path, std::ios::binary);
-			probe.read(magic, 4);
+		// Obsah souboru musí žít stejně dlouho jako dokument cgltf (u GLB na něj ukazuje vyrovnávací paměť BIN)
+		const std::vector<uint8_t> content = ReadWholeFile(path, label);
 
-			if (!probe && probe.gcount() < 4) {
-				magic[0] = '\0';
-			}
+		FileContext context;
+		context.directory = path.has_parent_path() ? path.parent_path() : fs::path(".");
+
+		cgltf_options options = {};
+		options.file.read = &ReadFileCallback;
+		options.file.release = &ReleaseFileCallback;
+		options.file.user_data = &context;
+
+		// GLB nebo glTF (JSON) pozná cgltf podle podpisu "glTF", přípona nerozhoduje
+		cgltf_data *raw = nullptr;
+		cgltf_result result = cgltf_parse(&options, content.data(), content.size(), &raw);
+		const std::unique_ptr<cgltf_data, DataDeleter> data(raw);
+
+		if (result != cgltf_result_success) {
+			throw std::runtime_error("Unable to read " + label + ": " + ResultText(result));
 		}
 
-		const bool isGlb = std::string(magic, 4) == "glTF";
-		const fs::path directory = path.has_parent_path() ? path.parent_path() : fs::path(".");
-		auto streamReader = std::make_shared<FileStreamReader>(directory);
+		// Cesta bez lomítka: cgltf pak předá ReadFileCallback samotné URI (dekódované), adresář doplní callback
+		result = cgltf_load_buffers(&options, data.get(), "model.gltf");
 
-		try {
-			std::unique_ptr<gltf::GLTFResourceReader> reader;
-			gltf::Document document;
-
-			if (isGlb) {
-				auto glbStream = std::make_shared<std::ifstream>(path, std::ios::binary);
-
-				if (!glbStream || !(*glbStream)) {
-					throw std::runtime_error("Unable to open " + TextUtil::PathToUtf8(path));
-				}
-
-				auto glbReader = std::make_unique<gltf::GLBResourceReader>(streamReader, glbStream);
-				document = gltf::Deserialize(glbReader->GetJson(), gltf::KHR::GetKHRExtensionDeserializer());
-				reader = std::move(glbReader);
-			}
-			else {
-				std::ifstream json(path, std::ios::binary);
-
-				if (!json) {
-					throw std::runtime_error("Unable to open " + TextUtil::PathToUtf8(path));
-				}
-
-				document = gltf::Deserialize(json, gltf::KHR::GetKHRExtensionDeserializer());
-				reader = std::make_unique<gltf::GLTFResourceReader>(streamReader);
-			}
-
-			Loader loader(document, *reader, targetFormat);
-
-			return loader.Run();
+		if (result != cgltf_result_success) {
+			throw std::runtime_error(context.error.empty() ? std::string("Unable to load the buffers of the file: ") + ResultText(result) : context.error);
 		}
-		catch (const gltf::GLTFException &ex) {
-			throw std::runtime_error(std::string("Microsoft glTF-SDK: ") + ex.what());
+
+		result = cgltf_validate(data.get());
+
+		if (result != cgltf_result_success) {
+			throw std::runtime_error(std::string("The file is not valid glTF: ") + ResultText(result));
 		}
+
+		Loader loader(*data, context.directory, targetFormat);
+
+		return loader.Run();
 	}
 }
